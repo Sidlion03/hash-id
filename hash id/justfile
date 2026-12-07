@@ -1,0 +1,21 @@
+set shell := ["bash", "-cu"]
+
+default:
+    @just --list
+
+install:
+    uv sync
+
+run *ARGS:
+    uv run python -m hash_identifier.main {{ARGS}}
+
+test:
+    uv run pytest -v
+
+lint:
+    uv run ruff check .
+    uv run mypy src tests
+
+format:
+    uv run ruff format .
+    uv run ruff check --fix .
