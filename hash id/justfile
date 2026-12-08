@@ -13,7 +13,7 @@ cli *ARGS:
     uv run hashid {{quote(ARGS)}}
 
 test:
-    uv run pytest -v tests/test_identifier.py
+    uv run pytest -v tests/test_hash_identifier.py
 
 lint:
     uv run ruff check .
