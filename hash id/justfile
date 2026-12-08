@@ -7,10 +7,13 @@ install:
     uv sync
 
 run *ARGS:
-    uv run python -m hash_identifier.main {{ARGS}}
+    uv run python -m hash_identifier.main {{quote(ARGS)}}
+
+cli *ARGS:
+    uv run hashid {{quote(ARGS)}}
 
 test:
-    uv run pytest -v
+    uv run pytest -v tests/test_identifier.py
 
 lint:
     uv run ruff check .

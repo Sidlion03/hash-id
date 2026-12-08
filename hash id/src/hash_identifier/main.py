@@ -54,6 +54,9 @@ What this file exposes
 # Standard library: parse command-line flags like `--top 3` into a
 # nice object so we do not have to slice `sys.argv` by hand.
 import argparse
+import base64
+import binascii
+import re
 
 # Standard library: access to interpreter internals — we use it to
 # write to stderr and to exit the process with a specific status code.
@@ -178,6 +181,8 @@ PREFIX_RULES: list[tuple[str, str, str]] = [
     ("{SMD5}", "LDAP SMD5", "LDAP salted MD5 (base64 payload)"),
     ("{MD5}", "LDAP MD5", "LDAP MD5 (base64 payload)"),
     ("{CRYPT}", "LDAP CRYPT", "LDAP wrapping a crypt(3) hash"),
+
+
 ]
 
 
@@ -201,31 +206,64 @@ _HEX_UPPER_CHARSET: frozenset[str] = frozenset("0123456789ABCDEF")
 
 # Length-in-hex-chars → list of algorithms, ordered by commonality
 HEX_LENGTH_RULES: dict[int, list[str]] = {
-    # 16 hex chars = 8 bytes = 64 bits. This is the pre-MySQL-4.1
-    # OLD_PASSWORD() output — still produced today by MySQL's
-    # OLD_PASSWORD() SQL function for legacy compatibility, and
-    # still appears in CTFs and old MySQL breach dumps. The only
-    # other thing that produces 16 hex chars in a security context
-    # is a 64-bit CRC, which is rare enough that MySQL323 outranks it
-    16: ["MySQL323", "CRC-64"],
-    # 32 hex chars = 16 bytes = 128 bits
+     16: ["MySQL323", "CRC-64"],
     32: ["MD5", "NTLM", "MD4", "RIPEMD-128"],
-    # 40 hex chars = 20 bytes = 160 bits
     40: ["SHA-1", "RIPEMD-160"],
-    # 48 hex chars = 24 bytes = 192 bits
     48: ["Tiger-192"],
-    # 56 hex chars = 28 bytes = 224 bits
     56: ["SHA-224", "SHA3-224"],
-    # 64 hex chars = 32 bytes = 256 bits
     64: ["SHA-256", "SHA3-256", "BLAKE2s-256", "RIPEMD-256"],
-    # 80 hex chars = 40 bytes = 320 bits (uncommon)
     80: ["RIPEMD-320"],
-    # 96 hex chars = 48 bytes = 384 bits
     96: ["SHA-384", "SHA3-384"],
-    # 128 hex chars = 64 bytes = 512 bits
     128: ["SHA-512", "SHA3-512", "BLAKE2b-512", "Whirlpool"],
 }
 
+PREFIX_LENGTH_RULES: list[tuple[str, str, str, range | None]] = [
+    # {PKCS5S2} (9) + base64(16B salt + 32B hash) = 64 chars -> exactly 73
+    (
+        "{PKCS5S2}",
+        "PBKDF2-SHA1 (Atlassian)",
+        "Jira / Confluence, base64(salt16 + hash32)",
+        range(73, 74),
+    ),
+    # passlib $pbkdf2$<rounds>$<salt>$<27 char checksum>, salt length varies
+    (
+        "$pbkdf2$",
+        "PBKDF2-SHA1 (passlib)",
+        "passlib adapted-base64 PBKDF2-SHA1",
+        None,
+    ),
+    # "$ml$" (4) + rounds (1-10 digits) + "$" + 64 hex salt + "$" + 128 hex hash
+    # = 198 + digits -> 199..208
+    (
+        "$ml$",
+        "macOS / iCloud Keychain",
+        "Apple PBKDF2-SHA512 (rounds, 64 hex salt, 128 hex hash)",
+        range(199, 209),
+    ),
+    # LDAP-style wrapper, body layout not verified -> prefix only
+    (
+        "{X-PBKDF2}",
+        "PBKDF2 (some Atlassian)",
+        "LDAP-style wrapper, body layout unverified",
+        None,
+    ),
+    # "$sha1$" (6) + rounds (1-10) + "$" + salt (1-64) + "$" + 28 checksum
+    # = 36 + digits + salt -> 38..110
+    (
+        "$sha1$",
+        "sha1crypt",
+        "NetBSD crypt(3) variant (rounds, salt, 28 char checksum)",
+        range(38, 111),
+    ),
+    # "$md5," (5) + "rounds=" (7) + digits (1-10) + "$" + salt (0-8) + "$$" + 22 checksum
+    # = 37 + digits + salt -> 38..55
+    (
+        "$md5,",
+        "Solaris MD5 crypt",
+        "Sun crypt(3), comma after md5 when rounds are set",
+        range(38, 56),
+    ),
+]
 
 # =============================================================================
 # Helpers
@@ -275,6 +313,9 @@ def _is_mysql5(text: str) -> bool:
         return False
     body = text[1 :]
     return all(c in _HEX_UPPER_CHARSET for c in body)
+
+
+
 
 
 # Traditional DES crypt — legacy /etc/passwd hashes from pre-shadow
@@ -395,6 +436,27 @@ def identify(raw_input: str) -> list[HashCandidate]:
                 )
             ]
 
+    for prefix, algorithm, note, valid_lengths in PREFIX_LENGTH_RULES:
+        if not text.startswith(prefix):
+            continue
+
+        if valid_lengths is None:
+            confidence: Confidence = "medium"
+            reason = f"prefix `{prefix}` — {note}; length not verified"
+        elif len(text) in valid_lengths:
+            confidence = "high"
+            reason = f"prefix `{prefix}` and length {len(text)} match — {note}"
+        else:
+            lo, hi = valid_lengths.start, valid_lengths.stop - 1
+            expected = str(lo) if lo == hi else f"{lo}-{hi}"
+            confidence = "low"
+            reason = (
+                f"prefix `{prefix}` matches but length {len(text)} "
+                f"is not the expected {expected} — {note}"
+            )
+
+        return [HashCandidate(algorithm, confidence, reason)]
+
     # ----- Step 2: special non-PHC formats -----
     # Formats that do not fit the `$algo$...` PHC mold but still have
     # unmistakable shapes. We check each in turn before falling through
@@ -449,7 +511,7 @@ def identify(raw_input: str) -> list[HashCandidate]:
                 "starts with `*` followed by 40 uppercase hex chars",
             )
         ]
-
+    
     # Traditional 13-char DES crypt — legacy /etc/passwd format
     # with no prefix at all. We report MEDIUM (not HIGH) because the
     # 13-char `./0-9A-Za-z` shape isn't fully unique to DES crypt
